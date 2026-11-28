@@ -135,6 +135,7 @@ data class MediaStream(
     @SerialName("Height") val height: Int? = null,
     @SerialName("Width") val width: Int? = null,
     @SerialName("Channels") val channels: Int? = null,
+    @SerialName("BitDepth") val bitDepth: Int? = null,
 ) {
     val label: String get() = displayTitle ?: title ?: language ?: "Faixa $index"
 }

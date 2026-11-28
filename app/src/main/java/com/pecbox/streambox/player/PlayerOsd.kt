@@ -31,6 +31,8 @@ class PlayerOsd(context: Context) : LinearLayout(context) {
     private val iconWrap = FrameLayout(context)
     private val icon = ImageView(context)
     private val label = TextView(context)       // "+30 s", "PAUSADO", "CANAL"
+    private val caption = TextView(context)     // na pausa: série ou filme
+    private val subcaption = TextView(context)  // na pausa: "T2 · E1 · Nome do episódio"
     private val time = TextView(context)
     private val total = TextView(context)
     private val bar = ProgressLine(context)
@@ -72,8 +74,21 @@ class PlayerOsd(context: Context) : LinearLayout(context) {
             addView(time)
             addView(total, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { marginStart = dp(6); bottomMargin = dp(2) })
         }
+        caption.apply {
+            setTextColor(Color.WHITE); setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            typeface = Typeface.DEFAULT_BOLD
+            maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
+            maxWidth = dp(420); visibility = View.GONE
+        }
+        subcaption.apply {
+            setTextColor(0xCCFFFFFF.toInt()); setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
+            maxWidth = dp(420); visibility = View.GONE
+        }
         val column = LinearLayout(context).apply {
             orientation = VERTICAL
+            addView(caption)
+            addView(subcaption, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) })
             addView(label)
             addView(timeRow)
             addView(bar, LayoutParams(dp(240), dp(4)).apply { topMargin = dp(6) })
@@ -89,12 +104,21 @@ class PlayerOsd(context: Context) : LinearLayout(context) {
             (if (deltaMs >= 0) "+" else "−") + step, pos, dur)
     }
 
-    fun showPause(paused: Boolean, pos: Long, dur: Long?) =
+    /** Pausado: mostra também o que está passando (título e, em série, temporada/episódio). */
+    fun showPause(paused: Boolean, pos: Long, dur: Long?, title: String? = null, detail: String? = null) {
+        setCaption(if (paused) title else null, if (paused) detail else null)
         render(if (paused) R.drawable.ic_sb_pause else R.drawable.ic_sb_play,
-            if (paused) "PAUSADO" else "REPRODUZINDO", pos, dur)
+            if (paused) "PAUSADO" else "REPRODUZINDO", pos, dur, keepCaption = true)
+    }
+
+    private fun setCaption(title: String?, detail: String?) {
+        caption.text = title.orEmpty(); caption.visibility = if (title.isNullOrBlank()) View.GONE else View.VISIBLE
+        subcaption.text = detail.orEmpty(); subcaption.visibility = if (detail.isNullOrBlank()) View.GONE else View.VISIBLE
+    }
 
     /** Número do canal sendo digitado na TV ao vivo. */
     fun showChannel(digits: String) {
+        setCaption(null, null)
         iconWrap.visibility = View.GONE
         bar.visibility = View.GONE
         total.visibility = View.GONE
@@ -103,7 +127,8 @@ class PlayerOsd(context: Context) : LinearLayout(context) {
         appear()
     }
 
-    private fun render(iconRes: Int, tag: String, pos: Long, dur: Long?) {
+    private fun render(iconRes: Int, tag: String, pos: Long, dur: Long?, keepCaption: Boolean = false) {
+        if (!keepCaption) setCaption(null, null)      // avançar/recuar: só o tempo
         iconWrap.visibility = View.VISIBLE
         icon.setImageResource(iconRes)
         label.text = tag

@@ -349,7 +349,11 @@ class JellyfinApi(private val s: Session) {
             mapOf("static" to true, "mediaSourceId" to itemId, "deviceId" to s.deviceId, "ApiKey" to s.token)
         ).toString()
 
-    /** Conversão HLS no servidor (H.264/AAC) quando o aparelho não consegue tocar o original. */
+    /**
+     * Conversão HLS no servidor quando o aparelho não consegue tocar o original.
+     * copyVideo: o aparelho decodifica o vídeo HEVC do arquivo; o servidor só reembala o vídeo (pedaços fMP4)
+     * e converte o que faltar (áudio). Sem isso, tudo vira H.264 em .ts, recodificado.
+     */
     fun hlsUrl(
         itemId: String,
         playSessionId: String,
@@ -357,16 +361,21 @@ class JellyfinApi(private val s: Session) {
         maxHeight: Int? = null,
         audioIndex: Int? = null,
         maxAudioChannels: Int = 2,
+        copyVideo: Boolean = false,
     ): String {
         val audioBitrate = if (maxAudioChannels > 2) 384_000 else 192_000
         return url(
             "/Videos/$itemId/master.m3u8",
             mapOf(
                 "mediaSourceId" to itemId, "deviceId" to s.deviceId, "ApiKey" to s.token,
-                "playSessionId" to playSessionId, "videoCodec" to "h264", "audioCodec" to "aac,mp3",
+                // o primeiro codec é o alvo se precisar recodificar; os outros só servem para copiar
+                "playSessionId" to playSessionId, "videoCodec" to if (copyVideo) "h264,hevc" else "h264",
+                "audioCodec" to "aac,mp3",
                 "maxStreamingBitrate" to maxBitrate, "videoBitRate" to (maxBitrate - audioBitrate).coerceAtLeast(300_000),
                 "audioBitRate" to audioBitrate, "maxHeight" to maxHeight, "audioStreamIndex" to audioIndex,
-                "transcodingMaxAudioChannels" to maxAudioChannels, "segmentContainer" to "ts", "breakOnNonKeyFrames" to true
+                "transcodingMaxAudioChannels" to maxAudioChannels,
+                "segmentContainer" to if (copyVideo) "mp4" else "ts",
+                "allowVideoStreamCopy" to true, "allowAudioStreamCopy" to true, "breakOnNonKeyFrames" to true
             )
         ).toString()
     }

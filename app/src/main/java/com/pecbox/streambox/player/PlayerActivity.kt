@@ -101,6 +101,8 @@ class PlayerActivity : ComponentActivity() {
         const val EXTRA_UA = "ua"            // cabeçalhos exigidos pelo canal (lista M3U)
         const val EXTRA_REFERER = "referer"
         private const val EXTRA_CONTINUE = "continue"  // episódio aberto pelo player anterior (não zera o tempo parado)
+        const val EXTRA_BACKDROP = "backdrop" // fundo e logo da tela de carregamento (já conhecidos por quem abriu)
+        const val EXTRA_LOGO = "logo"
         private const val IDLE_LIMIT_MS = 2 * 60 * 60_000L  // sem tocar no controle por 2 h: pergunta se ainda está assistindo
         private const val IDLE_ANSWER_MS = 60_000L          // tempo para responder antes de encerrar
         /** Último toque no controle (vale entre episódios, que abrem um player novo). */
@@ -137,7 +139,7 @@ class PlayerActivity : ComponentActivity() {
         )
 
         // Limites da conversão em "Original": o alvo acompanha o bitrate do arquivo
-        private const val CONVERSION_MIN_BITRATE = 8_000_000
+        private const val CONVERSION_MIN_BITRATE = 12_000_000   // o codificador de GPU antiga quadricula com menos
         private const val CONVERSION_DEFAULT_BITRATE = 20_000_000
         private const val CONVERSION_MAX_BITRATE = 40_000_000
     }
@@ -157,6 +159,8 @@ class PlayerActivity : ComponentActivity() {
 
     private var method = "DirectStream"
     private var triedHls = false
+    private var hlsCopy = false              // a conversão atual só reembala o vídeo (HEVC copiado)
+    private var copyFailed = false           // a reembalagem não tocou: a próxima conversão recodifica
     private var sourceSwaps = 0
     private var swappingSource = false
     private var sourceSwapped = false          // o indexador trocou a fonte nesta reprodução
@@ -279,6 +283,7 @@ class PlayerActivity : ComponentActivity() {
     private lateinit var episodesTitle: TextView
     private lateinit var episodesRow: LinearLayout
     private lateinit var seekOsd: PlayerOsd
+    private lateinit var cover: LoadingCover
     private lateinit var outlineSubs: OutlineSubtitles
     private var endedNaturally = false     // chegou ao fim do vídeo (para marcar como assistido)
     private var seekTarget = -1L           // posição acumulada enquanto o usuário aperta ←/→
@@ -365,9 +370,13 @@ class PlayerActivity : ComponentActivity() {
             orientation = LinearLayout.HORIZONTAL
             visibility = View.GONE
         }
+        cover = LoadingCover(this).apply {
+            onGone = { if (!isLive) view.setShowBuffering(PlayerView.SHOW_BUFFERING_ALWAYS) }
+        }
         val root = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
             addView(view, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            addView(cover, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
             addView(
                 optionsBar,
                 FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.END)
@@ -429,6 +438,7 @@ class PlayerActivity : ComponentActivity() {
 
     private fun startVod() {
         val id = itemId ?: return
+        showCover(intent.getStringExtra(EXTRA_BACKDROP), intent.getStringExtra(EXTRA_LOGO))
         val startMs = intent.getLongExtra(EXTRA_START_TICKS, 0L) / TICKS_PER_MS
         val pref = session.maxBitrate
         quality = QUALITIES.indexOfFirst { it.second == pref }.coerceAtLeast(0)
@@ -455,6 +465,7 @@ class PlayerActivity : ComponentActivity() {
                 applyVertical()
             }
             setLogo(jf.logoImage(item))
+            showCover(jf.backdropImage(item, 1280), jf.logoImage(item, 840))
             if (!subPicked) savedSub = session.trackChoice("sub", item.seriesId)
             if (!audioPicked) savedAudio = session.trackChoice("audio", item.seriesId) ?: TrackChoice(language = session.audioLang)
             restoreTracks()
@@ -598,8 +609,31 @@ class PlayerActivity : ComponentActivity() {
     /** Endereço da conversão na qualidade escolhida; em "Original", o mais fiel possível ao arquivo. */
     private fun conversionUrl(id: String): String {
         val q = QUALITIES[quality]
+        hlsCopy = q.second == 0 && !copyFailed && canCopyVideo()
         return if (q.second != 0) jf.hlsUrl(id, playSession, q.second, q.third, audioIndex)
-        else jf.hlsUrl(id, playSession, originalBitrate(), audioIndex = audioIndex, maxAudioChannels = conversionChannels())
+        else jf.hlsUrl(id, playSession, originalBitrate(), audioIndex = audioIndex, maxAudioChannels = conversionChannels(),
+            copyVideo = hlsCopy)
+    }
+
+    /**
+     * O aparelho decodifica o vídeo do arquivo (ex.: HEVC no Fire TV): a conversão só reembala o vídeo, sem perder
+     * qualidade nem ocupar o servidor. O que não tocou direto costuma ser o áudio (Opus, várias faixas) ou a legenda.
+     */
+    private fun canCopyVideo(): Boolean {
+        val video = source?.streams?.firstOrNull { it.type == "Video" } ?: return false
+        return DeviceCodecs.canDecode(video.codec, video.bitDepth)
+    }
+
+    /** A reembalagem (vídeo copiado) não tocou: pede a conversão completa, recodificando o vídeo. */
+    private fun retryWithoutCopy(): Boolean {
+        val p = player ?: return false
+        val id = itemId ?: return false
+        if (!currentIsHls || !hlsCopy || copyFailed) return false
+        copyFailed = true
+        val pos = p.currentPosition.coerceAtLeast(intent.getLongExtra(EXTRA_START_TICKS, 0L) / TICKS_PER_MS)
+        p.stop()
+        load(conversionUrl(id), pos, hls = true)
+        return true
     }
 
     /** Bitrate da conversão em "Original". H.264 precisa de mais bits que HEVC/AV1/VP9 para a mesma imagem. */
@@ -608,8 +642,10 @@ class PlayerActivity : ComponentActivity() {
         val bits = src?.bitrate ?: 0
         if (bits <= 0) return if ((src?.videoHeight ?: 0) > 1080) CONVERSION_MAX_BITRATE else CONVERSION_DEFAULT_BITRATE
         val codec = src?.streams?.firstOrNull { it.type == "Video" }?.codec?.lowercase()
-        val factor = if (codec == "h264" || codec == "avc") 1.0 else 1.5
-        return (bits * factor).toInt().coerceIn(CONVERSION_MIN_BITRATE, CONVERSION_MAX_BITRATE)
+        // Recodificar com a GPU do servidor (Intel antiga) pede folga: com 1,5x a imagem quadriculava
+        val factor = if (codec == "h264" || codec == "avc") 1.5 else 2.5
+        // nunca abaixo do original: o Jellyfin só copia o vídeo (HEVC reembalado) se o bitrate pedido couber
+        return maxOf((bits * factor).toInt().coerceIn(CONVERSION_MIN_BITRATE, CONVERSION_MAX_BITRATE), bits + 500_000)
     }
 
     /** Mantém o 5.1 quando a faixa tem e a saída de áudio do aparelho aceita. */
@@ -686,6 +722,7 @@ class PlayerActivity : ComponentActivity() {
     private fun convertIfUnsupported(tracks: Tracks): Boolean {
         val missing = listOf(C.TRACK_TYPE_VIDEO, C.TRACK_TYPE_AUDIO)
             .any { tracks.containsType(it) && !tracks.isTypeSupported(it, true) }
+        if (missing && retryWithoutCopy()) return true
         return missing && tryOtherSource(unsupportedVideoCodecs(tracks))
     }
 
@@ -748,6 +785,8 @@ class PlayerActivity : ComponentActivity() {
 
     private val listener = object : Player.Listener {
         override fun onVideoSizeChanged(videoSize: VideoSize) = fitOrientation(videoSize)
+
+        override fun onRenderedFirstFrame() { if (::cover.isInitialized) cover.dismiss() }
 
         override fun onPlaybackStateChanged(state: Int) {
             when (state) {
@@ -841,6 +880,7 @@ class PlayerActivity : ComponentActivity() {
                 handler.postDelayed({ player?.prepare() }, delayMs)
                 return
             }
+            if (isFormatError(error.errorCode) && retryWithoutCopy()) return
             if (!tryOtherSource()) {
                 Toast.makeText(this@PlayerActivity, "Não foi possível reproduzir: ${error.errorCodeName}", Toast.LENGTH_LONG).show()
                 finish()
@@ -927,6 +967,14 @@ class PlayerActivity : ComponentActivity() {
                 else if (player?.playWhenReady == false) showPauseOsd(true)
             }
         })
+    }
+
+    /** Capa de carregamento (fundo + logo pulsando) até o primeiro quadro; sem logo fica a bolinha de sempre. */
+    private fun showCover(backdropUrl: String?, logoUrl: String?) {
+        if (!::cover.isInitialized || isLive || logoUrl.isNullOrBlank()) return
+        view.setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
+        cover.show(backdropUrl, logoUrl)
+        if (!cover.covering) view.setShowBuffering(PlayerView.SHOW_BUFFERING_ALWAYS)
     }
 
     /** Troca a imagem do logo (null = sem logo: nada aparece). */
@@ -1936,8 +1984,21 @@ class PlayerActivity : ComponentActivity() {
         if (!::seekOsd.isInitialized || isLive) return
         handler.removeCallbacks(hideOsd)
         val dur = p.duration.takeIf { it > 0 }
-        seekOsd.showPause(paused, p.currentPosition, dur)
+        val (heading, detail) = nowPlayingLabel()
+        seekOsd.showPause(paused, p.currentPosition, dur, heading, detail)
         if (!paused) handler.postDelayed(hideOsd, 1200)
+    }
+
+    /** ("Série", "T2 · E1 · Nome do episódio") ou ("Filme", null). Antes das informações chegarem, usa o título recebido. */
+    private fun nowPlayingLabel(): Pair<String?, String?> {
+        val item = current
+        if (item != null) {
+            if (!item.isEpisode) return item.name to null
+            val numbers = listOfNotNull(item.seasonNumber?.let { "T$it" }, item.indexNumber?.let { "E$it" }).joinToString(" · ")
+            return (item.seriesName ?: title) to listOf(numbers, item.name).filter { it.isNotBlank() }.joinToString(" · ")
+        }
+        val parts = title.split(" · ", limit = 2)    // "Série · S01E02 · Nome" (vem de quem abriu o player)
+        return parts.first().ifBlank { null } to parts.getOrNull(1)
     }
 
     private fun togglePause() {
@@ -2062,6 +2123,8 @@ class PlayerActivity : ComponentActivity() {
                 .putExtra(EXTRA_TITLE, label)
                 .putExtra(EXTRA_START_TICKS, resume)
                 .putExtra(EXTRA_CONTINUE, true)
+                .putExtra(EXTRA_BACKDROP, jf.backdropImage(n, 1280))
+                .putExtra(EXTRA_LOGO, jf.logoImage(n, 840))
         )
         finish()
     }

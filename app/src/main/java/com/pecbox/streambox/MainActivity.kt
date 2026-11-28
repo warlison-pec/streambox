@@ -106,6 +106,9 @@ fun Context.play(item: Item, fromStart: Boolean = false) {
             .putExtra(PlayerActivity.EXTRA_ID, item.id)
             .putExtra(PlayerActivity.EXTRA_TITLE, title)
             .putExtra(PlayerActivity.EXTRA_START_TICKS, if (fromStart) 0L else item.userData?.positionTicks ?: 0L)
+            // tela de carregamento com o fundo e o logo já na abertura (sem esperar as informações do item)
+            .putExtra(PlayerActivity.EXTRA_BACKDROP, App.session.jellyfin.backdropImage(item, 1280))
+            .putExtra(PlayerActivity.EXTRA_LOGO, App.session.jellyfin.logoImage(item, 840))
     )
 }
 
