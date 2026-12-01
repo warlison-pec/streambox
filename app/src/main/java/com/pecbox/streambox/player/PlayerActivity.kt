@@ -64,6 +64,7 @@ import com.pecbox.streambox.data.Item
 import com.pecbox.streambox.data.MediaSegment
 import com.pecbox.streambox.data.TrackChoice
 import com.pecbox.streambox.data.SourceOption
+import com.pecbox.streambox.data.SourceUse
 import com.pecbox.streambox.data.IndexerApi
 import android.content.Intent
 import android.media.AudioManager
@@ -128,8 +129,10 @@ class PlayerActivity : ComponentActivity() {
         private const val MAX_NETWORK_RETRIES = 3
 
         /** Outras fontes pedidas ao indexador em uma reprodução, antes de recorrer à conversão. */
-        private const val MAX_SOURCE_SWAPS = 2
+        private const val MAX_SOURCE_SWAPS = 3
         private const val SOURCE_SWAP_TIMEOUT_MS = 16_000L
+        private const val ENTRY_SWAP_TIMEOUT_MS = 35_000L   // o servidor testa cada entrada (até ~10 s)
+        private const val ENTRY_TESTS_PER_SWAP = 3
 
         /** Reprodução direta que não começa nesse tempo conta como falha (o aparelho pode travar sem acusar erro). */
         private const val START_TIMEOUT_MS = 20_000L
@@ -182,7 +185,7 @@ class PlayerActivity : ComponentActivity() {
         override fun run() {
             if (loadReady || isLive || currentIsHls) return
             // as informações da fonte chegam depois do início: só então se sabe se é do TorBox
-            val limit = if (playingTorboxLink || isTorBoxSource(source)) TORBOX_START_TIMEOUT_MS else START_TIMEOUT_MS
+            val limit = if (playingTorboxLink || (torboxEntry == null && isTorBoxSource(source))) TORBOX_START_TIMEOUT_MS else START_TIMEOUT_MS
             val waited = SystemClock.elapsedRealtime() - loadStartedAt
             if (waited < limit) handler.postDelayed(this, limit - waited) else tryOtherSource()
         }
@@ -259,6 +262,7 @@ class PlayerActivity : ComponentActivity() {
     // Entrada da lista tocando no lugar do TorBox (escolhida no botão Fontes; vale só para esta reprodução)
     private var torboxEntry: String? = null
     private var torboxEntryHls = false
+    private val triedEntries = mutableSetOf<String>()   // entradas que já falharam (ou foram testadas) nesta reprodução
     private var liveStreamId: String? = null
     private var liveTune = 0                       // muda a cada sintonia: identifica respostas atrasadas
     private var liveReported: String? = null       // canal do Jellyfin informado como "em reprodução"
@@ -740,14 +744,23 @@ class PlayerActivity : ComponentActivity() {
         Toast.makeText(this, "Procurando outra fonte…", Toast.LENGTH_SHORT).show()
         p.stop()
         lifecycleScope.launch {
-            val result = withTimeoutOrNull(SOURCE_SWAP_TIMEOUT_MS) {
+            // Vídeo do TorBox: o indexador não troca sozinho (só itens das listas); nem pergunta, vai direto às entradas
+            val torboxItem = torboxEntry != null || torboxLink != null || isTorBoxSource(source)
+            val result = if (torboxItem) null else withTimeoutOrNull(SOURCE_SWAP_TIMEOUT_MS) {
                 runCatching { session.indexer.nextSource(id, codecs) }.getOrNull()
             }
-            swappingSource = false
             if (result?.switched != true) {
-                fallbackToConversion()
+                val entry = if (torboxItem || result?.reason == "not_managed")
+                    withTimeoutOrNull(ENTRY_SWAP_TIMEOUT_MS) { nextTorboxEntry(id) } else null
+                swappingSource = false
+                if (player == null) return@launch
+                if (entry?.entry != null) {
+                    playEntry(id, entry.entry, entry.hls, pos)
+                    Toast.makeText(this@PlayerActivity, "Tocando de outra fonte.", Toast.LENGTH_SHORT).show()
+                } else fallbackToConversion()
                 return@launch
             }
+            swappingSource = false
             sourceSwapped = true
             source = null
             sourceIsHls = false          // fonte nova: o formato é descoberto de novo
@@ -758,6 +771,36 @@ class PlayerActivity : ComponentActivity() {
             restoreTracks()
         }
         return true
+    }
+
+    /**
+     * Vídeo do TorBox que não tocou: testa as entradas das listas com o mesmo episódio (ou filme), na ordem do botão
+     * Fontes (dubladas antes, mais leves antes). O servidor confere cada uma antes de aceitar. Não troca áudio em
+     * português por legendado. null se nenhuma responder: aí sim, conversão.
+     */
+    private suspend fun nextTorboxEntry(id: String): SourceUse? {
+        val list = runCatching { session.indexer.sources(id, torboxEntry) }.getOrNull() ?: return null
+        if (list.kind != "torbox") return null
+        torboxEntry?.let(triedEntries::add)
+        val original = list.options.firstOrNull { it.id == "torbox" }?.language
+        val keepAudio = original == "Dublado" || original == "Dual áudio"
+        val candidates = list.options.filter {
+            it.id != "torbox" && !it.current && it.id !in triedEntries && !(keepAudio && it.language == "Legendado")
+        }
+        for (o in candidates.take(ENTRY_TESTS_PER_SWAP)) {
+            triedEntries += o.id
+            val r = runCatching { session.indexer.useSource(id, o.id) }.getOrNull() ?: continue
+            if (r.reload == "entry" && r.entry != null) return r
+        }
+        return null
+    }
+
+    /** Toca uma entrada da lista no lugar do vídeo do TorBox (vale só para esta reprodução). */
+    private fun playEntry(id: String, entry: String, hls: Boolean, pos: Long) {
+        torboxEntry = entry
+        torboxEntryHls = hls
+        method = "DirectPlay"
+        load(session.indexer.entryUrl(id, entry), pos, hls = false, m3u8 = hls)
     }
 
     /** Passa a tocar pela conversão do servidor, do mesmo ponto. Devolve false se não há para onde recorrer. */
@@ -959,7 +1002,8 @@ class PlayerActivity : ComponentActivity() {
                 triedDirectHls = true
                 sourceIsHls = true
                 val pos = p.currentPosition.coerceAtLeast(intent.getLongExtra(EXTRA_START_TICKS, 0L) / TICKS_PER_MS)
-                load(itemId?.let(::directHlsUrl) ?: currentUrl, pos, hls = false, m3u8 = true)
+                // entrada da lista no lugar do TorBox: é ela que se reabre como HLS, não o item do Jellyfin
+                load(if (torboxEntry != null) currentUrl else itemId?.let(::directHlsUrl) ?: currentUrl, pos, hls = false, m3u8 = true)
                 return
             }
             // Lista do indexador recusada (item que não é dele, sessão vencida): volta para a lista pelo Jellyfin,
@@ -1631,15 +1675,11 @@ class PlayerActivity : ComponentActivity() {
             }
             // fonte nova: as tentativas e a conversão recomeçam do zero
             triedHls = false; triedDirectHls = false; copyFailed = false; sourceSwaps = 0; sourceSwapped = false
-            torboxRenewed = false; audioIndex = null; audioRestored = false; subRestored = false
+            torboxRenewed = false; audioIndex = null; audioRestored = false; subRestored = false; triedEntries.clear()
             p.stop()
             when (r.reload) {
                 "entry" -> {
-                    val entry = r.entry ?: return@launch
-                    torboxEntry = entry
-                    torboxEntryHls = r.hls
-                    method = "DirectPlay"
-                    load(session.indexer.entryUrl(id, entry), pos, hls = false, m3u8 = r.hls)
+                    playEntry(id, r.entry ?: return@launch, r.hls, pos)
                 }
                 "torbox" -> {
                     torboxEntry = null
