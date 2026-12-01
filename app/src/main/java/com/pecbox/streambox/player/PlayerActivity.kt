@@ -136,6 +136,9 @@ class PlayerActivity : ComponentActivity() {
         /** Vídeo do TorBox: o CDN pode levar vários segundos para servir um trecho fora do cache; espera mais. */
         private const val TORBOX_START_TIMEOUT_MS = 40_000L
 
+        /** O aparelho recusou o certificado do TorBox (Android antigo): o resto da sessão do app vai pelo Jellyfin. */
+        @Volatile private var directTlsFailed = false
+
         /** Nomes usados pelo indexador para os codecs de vídeo que o aparelho recusou. */
         private val INDEXER_CODECS = mapOf(
             "video/avc" to "h264", "video/hevc" to "hevc", "video/av01" to "av1", "video/x-vnd.on2.vp9" to "vp9",
@@ -458,7 +461,7 @@ class PlayerActivity : ComponentActivity() {
         quality = QUALITIES.indexOfFirst { it.second == pref }.coerceAtLeast(0)
         val direct = quality == 0
         if (!direct) method = "Transcode"
-        else if (!session.indexer.enabled) load(jf.directStreamUrl(id), startMs, hls = false)
+        else if (!session.indexer.enabled || directTlsFailed) load(jf.directStreamUrl(id), startMs, hls = false)
         else lifecycleScope.launch {
             // Vídeo do TorBox: o indexador devolve o link e o aparelho baixa direto dele. Qualquer outra resposta
             // (não é do TorBox, indexador fora, TorBox sem link) segue pelo Jellyfin, como antes.
@@ -831,6 +834,9 @@ class PlayerActivity : ComponentActivity() {
     /** Erro do próprio formato (leitura, decodificação ou saída de áudio): repetir o mesmo arquivo não resolve. */
     private fun isFormatError(code: Int) = code in 3000..5999
 
+    private fun isTlsError(error: Throwable): Boolean = generateSequence(error as Throwable?) { it.cause }.take(10)
+        .any { it is javax.net.ssl.SSLException || it is java.security.cert.CertificateException }
+
     /** A fonte do Jellyfin é uma lista HLS (ex.: .strm do indexador que aponta para um .m3u8). */
     private fun isHlsSource(src: MediaSource?) =
         src?.container?.split(',')?.any { it.trim().lowercase() in setOf("hls", "m3u8") } == true
@@ -957,6 +963,13 @@ class PlayerActivity : ComponentActivity() {
                 val id = itemId ?: return
                 val pos = p.currentPosition.coerceAtLeast(intent.getLongExtra(EXTRA_START_TICKS, 0L) / TICKS_PER_MS)
                 load(jf.directStreamUrl(id), pos, hls = false, m3u8 = true)
+                return
+            }
+            // Certificado recusado pelo aparelho no link do TorBox: link novo não adianta; vai já pelo Jellyfin
+            if (playingTorboxLink && isTlsError(error)) {
+                directTlsFailed = true
+                val id = itemId ?: return
+                leaveTorboxLink(id, p.currentPosition.coerceAtLeast(intent.getLongExtra(EXTRA_START_TICKS, 0L) / TICKS_PER_MS))
                 return
             }
             // Link do TorBox recusado (vencido) ou rede que não voltou com as novas tentativas: link novo, depois Jellyfin.

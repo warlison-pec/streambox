@@ -1,9 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Permite http:// para servidores na rede local (ex.: http://192.168.1.16:8096). -->
+<!-- Permite http:// para servidores na rede local (ex.: http://192.168.1.16:8096).
+     As raízes ISRG (Let's Encrypt) vão junto: Android 7 (Fire TV Stick antigo) não confia nelas e recusa o link
+     direto do TorBox e as fontes das listas com certificado Let's Encrypt (cadeia nova, ISRG Root X2). -->
 <network-security-config>
     <base-config cleartextTrafficPermitted="true">
         <trust-anchors>
             <certificates src="system" />
+            <certificates src="@raw/isrg_root_x1" />
+            <certificates src="@raw/isrg_root_x2" />
         </trust-anchors>
     </base-config>
 </network-security-config>
