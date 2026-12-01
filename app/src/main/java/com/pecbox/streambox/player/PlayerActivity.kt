@@ -1036,6 +1036,15 @@ class PlayerActivity : ComponentActivity() {
                 renewTorboxLink(p.currentPosition.coerceAtLeast(intent.getLongExtra(EXTRA_START_TICKS, 0L) / TICKS_PER_MS))
                 return
             }
+            // Link do TorBox que nunca chegou a tocar (ex.: Apotecária): insistir na mesma conexão (1 + 2 + 4 s) e pedir
+            // outro link só atrasa. Recusado pelo servidor (link vencido) ainda ganha um link novo; o resto vai às listas.
+            if (playingTorboxLink && !started && !isFormatError(error.errorCode)) {
+                val id = itemId ?: return
+                val pos = p.currentPosition.coerceAtLeast(intent.getLongExtra(EXTRA_START_TICKS, 0L) / TICKS_PER_MS)
+                if (error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS && !torboxRenewed) renewTorboxLink(pos)
+                else leaveForLists(id, pos)
+                return
+            }
             // HLS direto com pedaço recusado (endereços relativos que só valem no indexador): não adianta insistir
             val hlsRefused = currentDirectHls && error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS
             if (!isFormatError(error.errorCode) && !hlsRefused && networkRetries < MAX_NETWORK_RETRIES) {
