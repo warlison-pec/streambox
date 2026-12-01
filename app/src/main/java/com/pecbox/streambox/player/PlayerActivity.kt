@@ -258,7 +258,9 @@ class PlayerActivity : ComponentActivity() {
     private var controlsVisible = false
     private var logoPeek = false
     private val endLogoPeek = Runnable { logoPeek = false; updateLogo() }
-    private val playSession = UUID.randomUUID().toString().replace("-", "")
+    // Muda a cada nova conversão pedida com a outra já tocando: o Jellyfin nomeia os pedaços pela sessão, não pela
+    // faixa, e com o mesmo nome devolve os pedaços já prontos da faixa antiga.
+    private var playSession = newPlaySession()
     private val handler = Handler(Looper.getMainLooper())
 
     // Abertura / créditos / próximo episódio
@@ -608,6 +610,14 @@ class PlayerActivity : ComponentActivity() {
 
     /** Endereço da conversão na qualidade escolhida; em "Original", o mais fiel possível ao arquivo. */
     private fun conversionUrl(id: String): String {
+        if (currentIsHls) {
+            // Troca de áudio ou de qualidade durante a conversão: a reembalagem termina o episódio em segundos, e
+            // com a mesma sessão o Jellyfin continuaria servindo os pedaços prontos com a faixa antiga.
+            val old = playSession
+            playSession = newPlaySession()
+            App.scope.launch { runCatching { jf.stopEncoding(old) } }
+        }
+        if (audioIndex == null) audioIndex = preferredAudioIndex()
         val q = QUALITIES[quality]
         hlsCopy = q.second == 0 && !copyFailed && canCopyVideo()
         return if (q.second != 0) jf.hlsUrl(id, playSession, q.second, q.third, audioIndex)
@@ -1299,7 +1309,7 @@ class PlayerActivity : ComponentActivity() {
             audioRestored = true
             val best = streams.maxByOrNull { trackScore(choice, it.language, it.label, choice.forced) } ?: return false
             if (trackScore(choice, best.language, best.label, choice.forced) == 0) return false
-            val playing = audioIndex ?: (streams.firstOrNull { it.isDefault } ?: streams.first()).index
+            val playing = audioIndex ?: streams.first().index     // sem índice na URL o Jellyfin usa a primeira
             if (best.index == playing) return false
             audioIndex = best.index
             reload()
@@ -1322,6 +1332,22 @@ class PlayerActivity : ComponentActivity() {
     }
 
     /** Idioma sem a região ("pt-BR", "por" e "pob" viram "pt"). */
+    private fun newPlaySession() = UUID.randomUUID().toString().replace("-", "")
+
+    /**
+     * Faixa de áudio pedida na conversão: a lembrada ou a do idioma preferido; sem nenhuma parecida, a marcada como
+     * padrão no arquivo. Sem o índice na URL o Jellyfin usa a primeira faixa, que num arquivo com várias dublagens
+     * costuma ser qualquer uma (ex.: espanhol de "Diários de uma Apotecária").
+     */
+    private fun preferredAudioIndex(): Int? {
+        val streams = source?.streams?.filter { it.type == "Audio" }.orEmpty()
+        if (streams.isEmpty()) return null
+        val choice = savedAudio ?: TrackChoice(language = session.audioLang)
+        val best = streams.maxByOrNull { trackScore(choice, it.language, it.label, choice.forced) }
+        if (best != null && trackScore(choice, best.language, best.label, choice.forced) > 0) return best.index
+        return (streams.firstOrNull { it.isDefault } ?: streams.first()).index
+    }
+
     private fun baseLanguage(lang: String?): String? =
         lang?.ifBlank { null }?.let { Util.normalizeLanguageCode(it) }?.lowercase()?.substringBefore('-')?.let { if (it == "pob") "pt" else it }
 

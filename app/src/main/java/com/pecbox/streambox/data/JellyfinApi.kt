@@ -497,6 +497,14 @@ class JellyfinApi(private val s: Session) {
         }
     }
 
+    /** Encerra a conversão desta sessão no servidor (ffmpeg e pedaços já gerados). */
+    suspend fun stopEncoding(playSessionId: String) {
+        s.http.fetch(
+            Request.Builder().url(url("/Videos/ActiveEncodings", mapOf("deviceId" to s.deviceId, "playSessionId" to playSessionId)))
+                .header("Authorization", authHeader()).delete().build()
+        )
+    }
+
     suspend fun closeLiveStream(liveStreamId: String) {
         postText("/LiveStreams/Close", "{}", mapOf("liveStreamId" to liveStreamId))
     }

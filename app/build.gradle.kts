@@ -11,13 +11,14 @@ val keystorePass = System.getenv("KS_PASS") ?: "streambox"
 android {
     namespace = "com.pecbox.streambox"
     compileSdk = 35
+    buildToolsVersion = "35.0.0"   // a da imagem de build (docker/Dockerfile); sem isso baixa a 34 a cada build
 
     defaultConfig {
         applicationId = "com.pecbox.streambox"
         minSdk = 23
         targetSdk = 35
-        versionCode = 52
-        versionName = "0.9.6"
+        versionCode = 53
+        versionName = "0.9.7"
     }
 
     /*
