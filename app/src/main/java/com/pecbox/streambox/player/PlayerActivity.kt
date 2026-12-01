@@ -80,6 +80,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.async
 import java.util.UUID
 
 /**
@@ -239,6 +241,7 @@ class PlayerActivity : ComponentActivity() {
     private var sourceIsHls = false             // a fonte atual é HLS (PlaybackInfo ou erro de formato)
     private var triedDirectHls = false
     private var source: MediaSource? = null // faixas do Jellyfin (legendas, áudio)
+    private var analysis: Deferred<MediaSource?>? = null   // PlaybackInfo em andamento
     private var liveStreamId: String? = null
     private var liveTune = 0                       // muda a cada sintonia: identifica respostas atrasadas
     private var liveReported: String? = null       // canal do Jellyfin informado como "em reprodução"
@@ -448,14 +451,17 @@ class PlayerActivity : ComponentActivity() {
         if (direct) load(jf.directStreamUrl(id), startMs, hls = false) else method = "Transcode"
         // Faixas e legendas em segundo plano (não atrasa o início da reprodução direta)
         lifecycleScope.launch {
-            source = runCatching { jf.playbackInfo(id).sources.firstOrNull() }.getOrNull()
+            source = analyze(id).await()
             if (isHlsSource(source)) sourceIsHls = true
             // Fonte HLS: troca já pela lista do indexador, sem esperar o erro do arquivo aberto como vídeo comum
             if (direct && sourceIsHls && !loadReady && !currentDirectHls && !triedDirectHls && !triedHls && !swappingSource) {
                 triedDirectHls = true
                 load(directHlsUrl(id), startMs, hls = false, m3u8 = true)
             }
-            if (!direct) load(conversionUrl(id), startMs, hls = true)
+            if (!direct) {
+                if (!ensureAnalyzed(id)) return@launch sourceUnavailable()
+                load(conversionUrl(id), startMs, hls = true)
+            }
             restoreTracks()
         }
         // Abertura, créditos e próximo episódio (também em segundo plano)
@@ -594,7 +600,7 @@ class PlayerActivity : ComponentActivity() {
         } else {
             method = "Transcode"
             lifecycleScope.launch {
-                ensureAnalyzed(id)
+                if (!ensureAnalyzed(id)) return@launch sourceUnavailable()
                 load(conversionUrl(id), pos, hls = true)
             }
         }
@@ -604,8 +610,21 @@ class PlayerActivity : ComponentActivity() {
      * O Jellyfin só analisa um .strm durante o PlaybackInfo. Conversão pedida antes disso sai sem codec definido
      * e sem aceleração de hardware, ocupando a CPU inteira do servidor.
      */
-    private suspend fun ensureAnalyzed(id: String) {
-        if (source?.streams.isNullOrEmpty()) source = runCatching { jf.playbackInfo(id).sources.firstOrNull() }.getOrNull() ?: source
+    private suspend fun ensureAnalyzed(id: String): Boolean {
+        if (!source?.streams.isNullOrEmpty()) return true
+        analysis?.takeIf { it.isActive }?.await()?.let { source = it }     // a do início ainda pode chegar
+        // O Jellyfin segue analisando depois que o pedido expira e guarda o resultado: a nova tentativa costuma vir rápido
+        repeat(2) { if (source?.streams.isNullOrEmpty()) source = analyze(id).await() ?: source }
+        return !source?.streams.isNullOrEmpty()
+    }
+
+    private fun analyze(id: String): Deferred<MediaSource?> =
+        lifecycleScope.async { runCatching { jf.playbackInfo(id).sources.firstOrNull() }.getOrNull() }.also { analysis = it }
+
+    /** Sem a análise a conversão sai às cegas (vídeo recodificado no processador do servidor): melhor não pedir. */
+    private fun sourceUnavailable() {
+        Toast.makeText(this, "O servidor não conseguiu abrir este vídeo agora. Tente de novo em instantes.", Toast.LENGTH_LONG).show()
+        finish()
     }
 
     /** Endereço da conversão na qualidade escolhida; em "Original", o mais fiel possível ao arquivo. */
@@ -722,7 +741,7 @@ class PlayerActivity : ComponentActivity() {
                 runCatching { session.indexer.restoreSource(id) }
             }
             // o erro pode chegar antes das informações do arquivo, e o alvo da conversão depende delas
-            ensureAnalyzed(id)
+            if (!ensureAnalyzed(id)) return@launch sourceUnavailable()
             load(conversionUrl(id), pos, hls = true)
         }
         return true

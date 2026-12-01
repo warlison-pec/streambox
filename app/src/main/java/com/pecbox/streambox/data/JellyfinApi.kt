@@ -9,6 +9,7 @@ import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.util.concurrent.TimeUnit
 
 /**
  * Cliente mínimo da API REST do Jellyfin (rotas do 10.9+ / 12).
@@ -20,6 +21,8 @@ class JellyfinApi(private val s: Session) {
         const val FIELDS = "Overview,Genres,ProductionYear,ChildCount,CommunityRating,OfficialRating,PrimaryImageAspectRatio"
         const val CLIENT = "StreamBox"
     }
+
+    private val probeHttp by lazy { s.http.newBuilder().readTimeout(90, TimeUnit.SECONDS).build() }
 
     private fun authHeader(token: String = s.token): String {
         val device = (Build.MODEL ?: "Android").replace("\"", "")
@@ -390,7 +393,12 @@ class JellyfinApi(private val s: Session) {
                "TranscodingProfiles":[{"Type":"Video","Container":"ts","Protocol":"hls","VideoCodec":"h264","AudioCodec":"aac,mp3","Context":"Streaming","MaxAudioChannels":"2","BreakOnNonKeyFrames":true}],
                "SubtitleProfiles":[{"Format":"vtt","Method":"External"},{"Format":"srt","Method":"External"},{"Format":"ass","Method":"External"},{"Format":"ssa","Method":"External"}]}}
         """.trimIndent()
-        val text = postText("/Items/$itemId/PlaybackInfo", body, mapOf("userId" to s.userId, "autoOpenLiveStream" to live))
+        // Num .strm o Jellyfin abre o vídeo pela internet para analisar: com a fonte lenta passa dos 30 s do cliente comum
+        val text = probeHttp.fetch(
+            Request.Builder().url(url("/Items/$itemId/PlaybackInfo", mapOf("userId" to s.userId, "autoOpenLiveStream" to live)))
+                .header("Authorization", authHeader())
+                .post(body.toRequestBody(JSON_TYPE)).build()
+        )
         return AppJson.decodeFromString(PlaybackInfo.serializer(), text)
     }
 
