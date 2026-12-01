@@ -222,6 +222,31 @@ data class IndexerSearch(val items: List<IndexerItem> = emptyList())
 @Serializable
 data class RequestCreated(val id: String, val state: String = "queued", val duplicate: Boolean = false)
 
+/** Uma fonte do botão Fontes do player (as URLs ficam no servidor). */
+@Serializable
+data class SourceOption(
+    val id: String,
+    val source: String = "",
+    val title: String = "",
+    val category: String = "",
+    val quality: String = "",
+    val language: String = "",      // "Dublado", "Legendado", "Dual áudio" ou "" (o nome não diz)
+    val current: Boolean = false,
+)
+
+/** kind: "torbox" (vídeo do TorBox + listas), "managed" (lista M3U) ou null (só o próprio arquivo). */
+@Serializable
+data class SourceList(
+    val kind: String? = null,
+    val title: String = "",
+    val pinned: Boolean = false,
+    val options: List<SourceOption> = emptyList(),
+)
+
+/** reload: "jellyfin" (o STRM já aponta para a nova), "torbox" (volta ao TorBox) ou "entry" (toca a entrada pelo indexador). */
+@Serializable
+data class SourceUse(val ok: Boolean = false, val reload: String? = null, val entry: String? = null, val hls: Boolean = false)
+
 @Serializable
 data class SourceSwitch(val switched: Boolean = false, val reason: String? = null, val quality: String? = null)
 

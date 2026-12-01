@@ -63,6 +63,7 @@ import com.pecbox.streambox.data.MediaStream
 import com.pecbox.streambox.data.Item
 import com.pecbox.streambox.data.MediaSegment
 import com.pecbox.streambox.data.TrackChoice
+import com.pecbox.streambox.data.SourceOption
 import com.pecbox.streambox.data.IndexerApi
 import android.content.Intent
 import android.media.AudioManager
@@ -247,6 +248,9 @@ class PlayerActivity : ComponentActivity() {
     private var torboxLink: String? = null
     private var playingTorboxLink = false       // o endereço carregado agora é o link do TorBox
     private var torboxRenewed = false           // já pediu link novo desde o último início bem-sucedido
+    // Entrada da lista tocando no lugar do TorBox (escolhida no botão Fontes; vale só para esta reprodução)
+    private var torboxEntry: String? = null
+    private var torboxEntryHls = false
     private var liveStreamId: String? = null
     private var liveTune = 0                       // muda a cada sintonia: identifica respostas atrasadas
     private var liveReported: String? = null       // canal do Jellyfin informado como "em reprodução"
@@ -613,6 +617,12 @@ class PlayerActivity : ComponentActivity() {
         val id = itemId ?: return
         val pos = player?.currentPosition ?: 0
         if (QUALITIES[quality].second == 0 && !triedHls) {
+            val entry = torboxEntry
+            if (entry != null) {
+                method = "DirectPlay"
+                load(session.indexer.entryUrl(id, entry), pos, hls = false, m3u8 = torboxEntryHls)
+                return
+            }
             method = if (torboxLink != null && !sourceIsHls) "DirectPlay" else "DirectStream"
             load(if (sourceIsHls) directHlsUrl(id) else directUrl(id), pos, hls = false, m3u8 = sourceIsHls)
         } else {
@@ -1007,6 +1017,7 @@ class PlayerActivity : ComponentActivity() {
             add(iconButton(R.drawable.ic_sb_subtitles, "Legendas") { showSubtitles() })
             add(iconButton(R.drawable.ic_sb_audio, "Áudio") { showAudio() })
             if (!isLive) add(iconButton(R.drawable.ic_sb_hd, "Qualidade") { showQuality() })
+            if (!isLive && session.indexer.enabled) add(iconButton(R.drawable.ic_sb_sources, "Fontes") { showSources() })
             if (!isTvDevice) add(iconButton(R.drawable.ic_sb_vertical, "Vertical") { toggleVertical() })
         }
         val basicId = resources.getIdentifier("exo_basic_controls", "id", packageName)
@@ -1195,11 +1206,13 @@ class PlayerActivity : ComponentActivity() {
     private fun showMenu() {
         val options = mutableListOf("Legendas", "Áudio")
         if (!isLive) options += "Qualidade"
+        if (!isLive && session.indexer.enabled) options += "Fontes"
         choose("Opções", options, -1) { i ->
             when (options[i]) {
                 "Legendas" -> showSubtitles()
                 "Áudio" -> showAudio()
                 "Qualidade" -> showQuality()
+                "Fontes" -> showSources()
             }
         }
     }
@@ -1542,6 +1555,103 @@ class PlayerActivity : ComponentActivity() {
             } catch (e: Exception) {
                 Toast.makeText(this@PlayerActivity, "Não foi possível baixar: ${e.friendly()}", Toast.LENGTH_LONG).show()
             }
+        }
+    }
+
+    /**
+     * Botão Fontes: as outras fontes do mesmo episódio (ou filme). No vídeo do TorBox aparecem o TorBox e as listas,
+     * e a escolha vale só para esta reprodução; no item da lista, a escolha fica para o item, como no painel.
+     * A troca automática quando a fonte falha continua igual; isto é só para escolher à mão (ex.: outro idioma).
+     */
+    private fun showSources() {
+        val id = itemId ?: return
+        lifecycleScope.launch {
+            val list = try {
+                session.indexer.sources(id, torboxEntry)
+            } catch (e: Exception) {
+                Toast.makeText(this@PlayerActivity, "Não foi possível ver as fontes: ${e.friendly()}", Toast.LENGTH_LONG).show()
+                return@launch
+            }
+            val kind = list.kind
+            if (kind == null || list.options.size < 2 && !(kind == "managed" && list.pinned)) {
+                Toast.makeText(this@PlayerActivity, "Este vídeo não tem outras fontes.", Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            val entries = mutableListOf<Pair<String, String>>()       // texto, id
+            if (kind == "managed" && list.pinned) entries += "Automática (o servidor escolhe)" to "auto"
+            list.options.forEach { o -> entries += sourceLabel(o) to o.id }
+            val checked = entries.indexOfFirst { (_, oid) -> list.options.any { it.id == oid && it.current } }
+            choose("Fontes", entries.map { it.first }, checked) { i ->
+                val pick = entries[i].second
+                if (i == checked) return@choose
+                applySource(id, pick)
+            }
+        }
+    }
+
+    private fun sourceLabel(o: SourceOption): String {
+        val name = o.source.substringBeforeLast('.').ifBlank { "Lista" }
+        return listOf(name, o.language, o.quality).filter { it.isNotBlank() }.joinToString(" · ")
+    }
+
+    /** O servidor testa a escolhida antes; se ela não responde, nada muda e a reprodução atual continua. */
+    private fun applySource(id: String, pick: String) {
+        Toast.makeText(this, "Testando a fonte…", Toast.LENGTH_SHORT).show()
+        lifecycleScope.launch {
+            val r = try {
+                session.indexer.useSource(id, pick)
+            } catch (e: Exception) {
+                Toast.makeText(this@PlayerActivity, "Fonte não trocada: ${e.friendly()}", Toast.LENGTH_LONG).show()
+                return@launch
+            }
+            val p = player ?: return@launch
+            val pos = p.currentPosition.coerceAtLeast(0)
+            if (currentIsHls) {           // estava na conversão: encerra a do servidor antes de abrir a nova fonte
+                val old = playSession
+                playSession = newPlaySession()
+                App.scope.launch { runCatching { jf.stopEncoding(old) } }
+            }
+            // fonte nova: as tentativas e a conversão recomeçam do zero
+            triedHls = false; triedDirectHls = false; copyFailed = false; sourceSwaps = 0; sourceSwapped = false
+            torboxRenewed = false; audioIndex = null; audioRestored = false; subRestored = false
+            p.stop()
+            when (r.reload) {
+                "entry" -> {
+                    val entry = r.entry ?: return@launch
+                    torboxEntry = entry
+                    torboxEntryHls = r.hls
+                    method = "DirectPlay"
+                    load(session.indexer.entryUrl(id, entry), pos, hls = false, m3u8 = r.hls)
+                }
+                "torbox" -> {
+                    torboxEntry = null
+                    val d = session.indexer.directVideo(id)
+                    torboxLink = (d as? IndexerApi.DirectVideo.Link)?.url
+                    method = if (torboxLink != null) "DirectPlay" else "DirectStream"
+                    load(directUrl(id), pos, hls = false)
+                }
+                else -> {                 // item da lista: o mesmo STRM já aponta para a fonte escolhida
+                    torboxEntry = null
+                    source = null
+                    sourceIsHls = false
+                    if (QUALITIES[quality].second != 0) {
+                        method = "Transcode"
+                        if (!ensureAnalyzed(id)) return@launch sourceUnavailable()
+                        load(conversionUrl(id), pos, hls = true)
+                    } else {
+                        method = "DirectStream"
+                        load(jf.directStreamUrl(id), pos, hls = false)
+                        source = analyze(id).await()
+                        if (isHlsSource(source)) {
+                            sourceIsHls = true
+                            triedDirectHls = true
+                            load(directHlsUrl(id), pos, hls = false, m3u8 = true)
+                        }
+                    }
+                    restoreTracks()
+                }
+            }
+            Toast.makeText(this@PlayerActivity, "Fonte trocada.", Toast.LENGTH_SHORT).show()
         }
     }
 

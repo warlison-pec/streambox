@@ -105,6 +105,35 @@ class IndexerApi(private val s: Session) {
         }
     }
 
+    /** Fontes do item para o botão Fontes do player. current: a entrada que este aparelho toca no lugar do TorBox. */
+    suspend fun sources(itemId: String, current: String?): SourceList {
+        if (!enabled) return SourceList()
+        val url = (s.indexerUrl.trimEnd('/') + "/sources").toHttpUrl().newBuilder()
+            .addQueryParameter("itemId", itemId.replace("-", ""))
+            .apply { if (!current.isNullOrBlank()) addQueryParameter("current", current) }
+            .build()
+        val text = s.http.fetch(Request.Builder().url(url).header("X-Emby-Token", s.token).build())
+        return AppJson.decodeFromString(SourceList.serializer(), text)
+    }
+
+    // O servidor testa a fonte escolhida antes de trocar (alguns segundos)
+    private val slow by lazy { s.http.newBuilder().readTimeout(45, java.util.concurrent.TimeUnit.SECONDS).build() }
+
+    /** Troca a fonte. Fonte que não responde: ApiException com a mensagem do servidor, e nada muda. */
+    suspend fun useSource(itemId: String, id: String): SourceUse {
+        val body = buildJsonObject {
+            put("itemId", itemId.replace("-", ""))
+            put("id", id)
+        }.toString()
+        val text = slow.fetch(request("/source/use").post(body.toRequestBody(JSON_TYPE)).build())
+        return AppJson.decodeFromString(SourceUse.serializer(), text)
+    }
+
+    /** Endereço para tocar uma entrada da lista no lugar do vídeo do TorBox (lista HLS ou redirecionamento). */
+    fun entryUrl(itemId: String, entry: String): String =
+        (s.indexerUrl.trimEnd('/') + "/video/" + itemId.replace("-", "")).toHttpUrl().newBuilder()
+            .addQueryParameter("t", s.token).addQueryParameter("entry", entry).build().toString()
+
     /** A fonte atual não tocou neste aparelho: pede ao indexador que troque por outra do mesmo conteúdo. */
     suspend fun nextSource(itemId: String, codecs: List<String>): SourceSwitch {
         val body = buildJsonObject {
