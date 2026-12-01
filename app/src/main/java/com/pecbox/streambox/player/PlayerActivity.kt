@@ -63,6 +63,7 @@ import com.pecbox.streambox.data.MediaStream
 import com.pecbox.streambox.data.Item
 import com.pecbox.streambox.data.MediaSegment
 import com.pecbox.streambox.data.TrackChoice
+import com.pecbox.streambox.data.IndexerApi
 import android.content.Intent
 import android.media.AudioManager
 import com.pecbox.streambox.data.friendly
@@ -176,7 +177,7 @@ class PlayerActivity : ComponentActivity() {
         override fun run() {
             if (loadReady || isLive || currentIsHls) return
             // as informações da fonte chegam depois do início: só então se sabe se é do TorBox
-            val limit = if (isTorBoxSource(source)) TORBOX_START_TIMEOUT_MS else START_TIMEOUT_MS
+            val limit = if (playingTorboxLink || isTorBoxSource(source)) TORBOX_START_TIMEOUT_MS else START_TIMEOUT_MS
             val waited = SystemClock.elapsedRealtime() - loadStartedAt
             if (waited < limit) handler.postDelayed(this, limit - waited) else tryOtherSource()
         }
@@ -242,6 +243,10 @@ class PlayerActivity : ComponentActivity() {
     private var triedDirectHls = false
     private var source: MediaSource? = null // faixas do Jellyfin (legendas, áudio)
     private var analysis: Deferred<MediaSource?>? = null   // PlaybackInfo em andamento
+    // Vídeo do TorBox tocado direto do link dele (o vídeo não passa pelo servidor). null = pelo Jellyfin.
+    private var torboxLink: String? = null
+    private var playingTorboxLink = false       // o endereço carregado agora é o link do TorBox
+    private var torboxRenewed = false           // já pediu link novo desde o último início bem-sucedido
     private var liveStreamId: String? = null
     private var liveTune = 0                       // muda a cada sintonia: identifica respostas atrasadas
     private var liveReported: String? = null       // canal do Jellyfin informado como "em reprodução"
@@ -448,7 +453,19 @@ class PlayerActivity : ComponentActivity() {
         val pref = session.maxBitrate
         quality = QUALITIES.indexOfFirst { it.second == pref }.coerceAtLeast(0)
         val direct = quality == 0
-        if (direct) load(jf.directStreamUrl(id), startMs, hls = false) else method = "Transcode"
+        if (!direct) method = "Transcode"
+        else if (!session.indexer.enabled) load(jf.directStreamUrl(id), startMs, hls = false)
+        else lifecycleScope.launch {
+            // Vídeo do TorBox: o indexador devolve o link e o aparelho baixa direto dele. Qualquer outra resposta
+            // (não é do TorBox, indexador fora, TorBox sem link) segue pelo Jellyfin, como antes.
+            val r = session.indexer.directVideo(id)
+            if (r is IndexerApi.DirectVideo.Link) torboxLink = r.url
+            // a lista HLS do indexador já pode ter sido aberta enquanto isso (fonte HLS): não passa por cima
+            if (!triedDirectHls && !triedHls && !swappingSource) {
+                method = if (torboxLink != null) "DirectPlay" else "DirectStream"
+                load(directUrl(id), startMs, hls = false)
+            }
+        }
         // Faixas e legendas em segundo plano (não atrasa o início da reprodução direta)
         lifecycleScope.launch {
             source = analyze(id).await()
@@ -560,6 +577,7 @@ class PlayerActivity : ComponentActivity() {
         networkRetries = 0
         currentUrl = url
         currentIsHls = hls
+        playingTorboxLink = torboxLink != null && url == torboxLink
         currentDirectHls = m3u8 && !hls
         currentIndexerHls = currentDirectHls && session.indexer.enabled && url.startsWith(session.indexerUrl.trimEnd('/') + "/hls/")
         loadReady = false
@@ -595,8 +613,8 @@ class PlayerActivity : ComponentActivity() {
         val id = itemId ?: return
         val pos = player?.currentPosition ?: 0
         if (QUALITIES[quality].second == 0 && !triedHls) {
-            method = "DirectStream"
-            load(if (sourceIsHls) directHlsUrl(id) else jf.directStreamUrl(id), pos, hls = false, m3u8 = sourceIsHls)
+            method = if (torboxLink != null && !sourceIsHls) "DirectPlay" else "DirectStream"
+            load(if (sourceIsHls) directHlsUrl(id) else directUrl(id), pos, hls = false, m3u8 = sourceIsHls)
         } else {
             method = "Transcode"
             lifecycleScope.launch {
@@ -760,6 +778,37 @@ class PlayerActivity : ComponentActivity() {
         .flatMap { group -> (0 until group.length).mapNotNull { INDEXER_CODECS[group.getTrackFormat(it).sampleMimeType] } }
         .distinct()
 
+    /** Reprodução direta: o link do TorBox quando houver, senão o arquivo pelo Jellyfin. */
+    private fun directUrl(id: String) = torboxLink ?: jf.directStreamUrl(id)
+
+    /**
+     * O link do TorBox parou de responder (vencido depois de uma pausa longa, recusado, rede caiu de vez): pede um link
+     * novo ao indexador, uma vez; se não vier ou falhar de novo, volta para o caminho de antes, pelo Jellyfin.
+     */
+    private fun renewTorboxLink(pos: Long) {
+        val id = itemId ?: return
+        if (torboxRenewed) {
+            leaveTorboxLink(id, pos)
+            return
+        }
+        torboxRenewed = true
+        player?.stop()
+        lifecycleScope.launch {
+            val r = session.indexer.directVideo(id, fresh = true)
+            if (player == null) return@launch
+            if (r is IndexerApi.DirectVideo.Link) {
+                torboxLink = r.url
+                load(r.url, pos, hls = false)
+            } else leaveTorboxLink(id, pos)
+        }
+    }
+
+    private fun leaveTorboxLink(id: String, pos: Long) {
+        torboxLink = null
+        method = "DirectStream"
+        load(jf.directStreamUrl(id), pos, hls = false)
+    }
+
     /**
      * Reprodução direta de uma fonte HLS. Pelo indexador quando houver: pelo Jellyfin, os pedaços que o indexador
      * reescreve (/play/…/s.ts) viram caminhos do Jellyfin, que os recusa, e o vídeo acabava convertido sem precisar.
@@ -825,6 +874,7 @@ class PlayerActivity : ComponentActivity() {
                 }
                 Player.STATE_READY -> {
                     loadReady = true
+                    if (playingTorboxLink) torboxRenewed = false
                     handler.removeCallbacks(startTimeout)
                     reportLiveStart()
                     if (!started) {
@@ -883,7 +933,7 @@ class PlayerActivity : ComponentActivity() {
             if (isLive) { reconnect(error.errorCodeName); return }
             // Reprodução direta de uma lista HLS aberta como arquivo comum: tenta de novo avisando que é HLS,
             // antes de pedir outra fonte ou a conversão (o vídeo costuma tocar direto, sem ocupar o servidor)
-            if (isFormatError(error.errorCode) && !currentIsHls && !currentDirectHls && !triedDirectHls && itemId != null &&
+            if (isFormatError(error.errorCode) && !currentIsHls && !currentDirectHls && !triedDirectHls && itemId != null && !playingTorboxLink &&
                 (error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED || sourceIsHls)) {
                 triedDirectHls = true
                 sourceIsHls = true
@@ -897,6 +947,13 @@ class PlayerActivity : ComponentActivity() {
                 val id = itemId ?: return
                 val pos = p.currentPosition.coerceAtLeast(intent.getLongExtra(EXTRA_START_TICKS, 0L) / TICKS_PER_MS)
                 load(jf.directStreamUrl(id), pos, hls = false, m3u8 = true)
+                return
+            }
+            // Link do TorBox recusado (vencido) ou rede que não voltou com as novas tentativas: link novo, depois Jellyfin.
+            // Erro de formato não entra aqui: o arquivo é o mesmo pelo Jellyfin, e segue para a conversão.
+            if (playingTorboxLink && !isFormatError(error.errorCode) &&
+                (error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS || networkRetries >= MAX_NETWORK_RETRIES)) {
+                renewTorboxLink(p.currentPosition.coerceAtLeast(intent.getLongExtra(EXTRA_START_TICKS, 0L) / TICKS_PER_MS))
                 return
             }
             // HLS direto com pedaço recusado (endereços relativos que só valem no indexador): não adianta insistir

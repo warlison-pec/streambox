@@ -4,6 +4,8 @@ import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -58,6 +60,49 @@ class IndexerApi(private val s: Session) {
         if (!enabled) return null
         return (s.indexerUrl.trimEnd('/') + "/hls/" + itemId.replace("-", "")).toHttpUrl().newBuilder()
             .addQueryParameter("t", s.token).build().toString()
+    }
+
+    /** Resposta de [directVideo]. */
+    sealed class DirectVideo {
+        /** Link do TorBox: o aparelho toca direto dele, sem o vídeo passar pelo servidor. */
+        data class Link(val url: String) : DirectVideo()
+        /** O item não é vídeo do TorBox (ou o indexador não conhece a rota): segue pelo Jellyfin. */
+        object NotDirect : DirectVideo()
+        /** O indexador não respondeu ou o TorBox não deu link agora: segue pelo Jellyfin. */
+        object Failed : DirectVideo()
+    }
+
+    // Lê só o redirecionamento (o Location é o link do TorBox). O indexador pode levar alguns segundos para gerar o
+    // link (mais se o item tiver saído da conta e voltar pelo hash); passou disso, o Jellyfin assume.
+    private val noRedirect by lazy {
+        s.http.newBuilder().followRedirects(false).followSslRedirects(false)
+            .callTimeout(25, java.util.concurrent.TimeUnit.SECONDS).build()
+    }
+
+    /**
+     * Link direto da fonte para vídeos do TorBox. fresh = o link anterior falhou neste aparelho: pede outro.
+     * Nunca lança: qualquer falha vira [DirectVideo.Failed] ou [DirectVideo.NotDirect].
+     */
+    suspend fun directVideo(itemId: String, fresh: Boolean = false): DirectVideo {
+        if (!enabled) return DirectVideo.NotDirect
+        val url = runCatching {
+            (s.indexerUrl.trimEnd('/') + "/video/" + itemId.replace("-", "")).toHttpUrl().newBuilder()
+                .addQueryParameter("t", s.token)
+                .apply { if (fresh) addQueryParameter("fresh", "1") }
+                .build()
+        }.getOrNull() ?: return DirectVideo.NotDirect
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                noRedirect.newCall(Request.Builder().url(url).build()).execute().use { r ->
+                    val location = r.header("Location")
+                    when {
+                        r.code in 301..308 && location != null && location.startsWith("http") -> DirectVideo.Link(location)
+                        r.code == 404 -> DirectVideo.NotDirect          // não é do TorBox, ou indexador sem a rota
+                        else -> DirectVideo.Failed
+                    }
+                }
+            }.getOrDefault(DirectVideo.Failed)
+        }
     }
 
     /** A fonte atual não tocou neste aparelho: pede ao indexador que troque por outra do mesmo conteúdo. */
