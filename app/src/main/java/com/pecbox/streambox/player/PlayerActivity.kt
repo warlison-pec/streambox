@@ -107,6 +107,7 @@ class PlayerActivity : ComponentActivity() {
         private const val EXTRA_CONTINUE = "continue"  // episódio aberto pelo player anterior (não zera o tempo parado)
         const val EXTRA_BACKDROP = "backdrop" // fundo e logo da tela de carregamento (já conhecidos por quem abriu)
         const val EXTRA_LOGO = "logo"
+        private const val BACKGROUND_LIMIT_MS = 10 * 60_000L  // fora da tela por 10 min: encerra a reprodução
         private const val IDLE_LIMIT_MS = 2 * 60 * 60_000L  // sem tocar no controle por 2 h: pergunta se ainda está assistindo
         private const val IDLE_ANSWER_MS = 60_000L          // tempo para responder antes de encerrar
         /** Último toque no controle (vale entre episódios, que abrem um player novo). */
@@ -193,6 +194,10 @@ class PlayerActivity : ComponentActivity() {
     }
     private var userPaused = false             // pausa pedida pelo usuário: a única que o ao vivo respeita
     private var inBackground = false           // app fora da tela (Fire TV desligado, botão Home…)
+    private var backgroundAt = 0L              // quando saiu da tela (elapsedRealtime, conta o sono)
+    private val backgroundLimit = Runnable { if (inBackground) finish() }   // finish → release → "Stopped"
+    /** Há uma reprodução anunciada ao Jellyfin que recebe progresso periódico. */
+    private val reportsProgress get() = (started && !isLive) || liveReported != null
 
     // "Você ainda está assistindo?" depois de muito tempo sem tocar no controle
     private lateinit var stillCard: LinearLayout
@@ -2528,7 +2533,11 @@ class PlayerActivity : ComponentActivity() {
         super.onStart()
         Notices.playerSink = noticeSink
         if (inBackground) {
+            handler.removeCallbacks(backgroundLimit)
+            // O timer não anda com o aparelho em sono profundo: confere pelo relógio real ao voltar
+            if (SystemClock.elapsedRealtime() - backgroundAt >= BACKGROUND_LIMIT_MS) { finish(); return }
             inBackground = false
+            if (reportsProgress) { handler.removeCallbacks(progressTask); handler.postDelayed(progressTask, 10_000) }
             lastInteractionAt = SystemClock.elapsedRealtime()   // voltou para a tela: tem alguém olhando
             // Ao vivo foi parado ao sair: sintoniza de novo, já no ponto atual da transmissão
             if (isLive && player != null && currentUrl.isNotEmpty()) {
@@ -2549,6 +2558,14 @@ class PlayerActivity : ComponentActivity() {
             handler.removeCallbacks(stallTask)
             player?.stop()
         } else player?.pause()
+        // Fora da tela não manda mais progresso: um último "pausado" e silêncio. Assim o Jellyfin
+        // encerra a sessão sozinho (~5 min sem notícias) em vez de mostrar o aparelho ativo para sempre.
+        handler.removeCallbacks(progressTask)
+        if (reportsProgress) report { id, ticks, _ -> jf.reportProgress(id, ticks, true, method, playSession) }
+        // Muito tempo fora da tela (Fire TV desligado): fecha o player e avisa o servidor que parou
+        backgroundAt = SystemClock.elapsedRealtime()
+        handler.removeCallbacks(backgroundLimit)
+        handler.postDelayed(backgroundLimit, BACKGROUND_LIMIT_MS)
     }
 
     override fun onDestroy() {
@@ -2574,6 +2591,7 @@ class PlayerActivity : ComponentActivity() {
         handler.removeCallbacks(hideExitHint)
         handler.removeCallbacks(hideNotice)
         handler.removeCallbacks(idleTask)
+        handler.removeCallbacks(backgroundLimit)
         if (started && !isLive) {
             val id = itemId
             val posMs = p.currentPosition
