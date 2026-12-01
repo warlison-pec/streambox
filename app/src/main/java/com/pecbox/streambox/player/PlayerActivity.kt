@@ -137,8 +137,8 @@ class PlayerActivity : ComponentActivity() {
         /** Reprodução direta que não começa nesse tempo conta como falha (o aparelho pode travar sem acusar erro). */
         private const val START_TIMEOUT_MS = 20_000L
 
-        /** Vídeo do TorBox: o CDN pode levar vários segundos para servir um trecho fora do cache; espera mais. */
-        private const val TORBOX_START_TIMEOUT_MS = 40_000L
+        /** Vídeo do TorBox: era 40 s; com as listas como alternativa, esperar tanto só atrasa a troca. */
+        private const val TORBOX_START_TIMEOUT_MS = 20_000L
 
         /** O aparelho recusou o certificado do TorBox (Android antigo): o resto da sessão do app vai pelo Jellyfin. */
         @Volatile private var directTlsFailed = false
@@ -732,7 +732,7 @@ class PlayerActivity : ComponentActivity() {
      * A fonte não tocou neste aparelho: pede outra ao indexador e repete a reprodução direta, do mesmo ponto.
      * O servidor só converte quando não há outra. Devolve false se não há para onde recorrer.
      */
-    private fun tryOtherSource(codecs: List<String> = emptyList()): Boolean {
+    private fun tryOtherSource(codecs: List<String> = emptyList(), orElse: ((Long) -> Unit)? = null): Boolean {
         val p = player ?: return false
         val id = itemId ?: return false
         if (triedHls || currentIsHls || isLive) return false
@@ -757,7 +757,7 @@ class PlayerActivity : ComponentActivity() {
                 if (entry?.entry != null) {
                     playEntry(id, entry.entry, entry.hls, pos)
                     Toast.makeText(this@PlayerActivity, "Tocando de outra fonte.", Toast.LENGTH_SHORT).show()
-                } else fallbackToConversion()
+                } else if (orElse != null) orElse(pos) else fallbackToConversion()
                 return@launch
             }
             swappingSource = false
@@ -849,7 +849,7 @@ class PlayerActivity : ComponentActivity() {
     private fun renewTorboxLink(pos: Long) {
         val id = itemId ?: return
         if (torboxRenewed) {
-            leaveTorboxLink(id, pos)
+            leaveForLists(id, pos)
             return
         }
         torboxRenewed = true
@@ -860,8 +860,16 @@ class PlayerActivity : ComponentActivity() {
             if (r is IndexerApi.DirectVideo.Link) {
                 torboxLink = r.url
                 load(r.url, pos, hls = false)
-            } else leaveTorboxLink(id, pos)
+            } else leaveForLists(id, pos)
         }
+    }
+
+    /**
+     * Segunda falha do link do TorBox: vai direto às fontes das listas. Sem nenhuma que responda, tenta o mesmo vídeo
+     * pelo Jellyfin (ele baixa do TorBox pelo servidor) e só depois a conversão.
+     */
+    private fun leaveForLists(id: String, pos: Long) {
+        if (!tryOtherSource(orElse = { at -> leaveTorboxLink(id, at) })) leaveTorboxLink(id, pos)
     }
 
     private fun leaveTorboxLink(id: String, pos: Long) {

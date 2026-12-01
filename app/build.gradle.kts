@@ -17,8 +17,8 @@ android {
         applicationId = "com.pecbox.streambox"
         minSdk = 23
         targetSdk = 35
-        versionCode = 59
-        versionName = "0.9.13"
+        versionCode = 60
+        versionName = "0.9.14"
     }
 
     /*
