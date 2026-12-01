@@ -8,3 +8,7 @@ keystore/*.jks
 *.iml
 dist/
 *.zip
+
+# local: Claude Code e log de teste do player
+.claude/
+player.log
