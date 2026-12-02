@@ -58,6 +58,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -233,7 +235,27 @@ private class TvRows(
     val poster: Dp, val rowH: Dp, val endSpace: Dp,
     val spec: BringIntoViewSpec,            // rolagem padrão, devolvida às fileiras horizontais
     val rowFocus: (Int) -> Unit,
-)
+) {
+    /** Cartões na tela ("fileira/item" → FocusRequester) e o último que teve foco. */
+    val cards = HashMap<String, FocusRequester>()
+    var lastCard: String? = null
+}
+
+/**
+ * Na TV: registra o cartão para que o foco possa voltar exatamente para ele (ao fechar o menu
+ * lateral, por exemplo) e anota qual foi o último cartão em foco.
+ */
+@Composable
+private fun TvRows?.cardMod(rowKey: String, item: Item): Modifier {
+    if (this == null) return Modifier
+    val key = "$rowKey/${item.id}"
+    val req = remember(key) { FocusRequester() }
+    DisposableEffect(key) {
+        cards[key] = req
+        onDispose { if (cards[key] === req) cards.remove(key) }
+    }
+    return Modifier.focusRequester(req).onFocusChanged { if (it.hasFocus) lastCard = key }
+}
 
 /** Na TV: fileira com altura fixa (cabe inteira) e que avisa quando ganha foco. */
 private fun Modifier.rowFocus(tv: TvRows?, index: Int): Modifier =
@@ -290,7 +312,7 @@ private fun LazyListScope.homeRows(rows: List<HomeRow>, nav: Nav, ctx: Context, 
                     subtitle = if (it.isEpisode) it.episodeLabel else it.year?.toString(),
                     image = jf.landscapeImage(it), landscape = true, progress = it.progress,
                     width = wideW ?: if (tv) 260.dp else 200.dp, showText = text,
-                    onFocus = focusOf(onFocus, it),
+                    onFocus = focusOf(onFocus, it), modifier = tvRows.cardMod(row.key, it),
                     onClick = { ctx.play(it) },
                 )
                 RowStyle.NEXT_UP -> MediaCard(
@@ -298,7 +320,7 @@ private fun LazyListScope.homeRows(rows: List<HomeRow>, nav: Nav, ctx: Context, 
                     image = jf.landscapeImage(it), landscape = true,
                     width = wideW ?: if (tv) 260.dp else 200.dp, showText = text,
                     played = Watched.isPlayed(it),
-                    onFocus = focusOf(onFocus, it),
+                    onFocus = focusOf(onFocus, it), modifier = tvRows.cardMod(row.key, it),
                     onClick = { if (tv) ctx.play(it) else nav.push(Route.Details(it.id)) },
                 )
                 RowStyle.POSTER, RowStyle.ARRIVED -> MediaCard(
@@ -307,7 +329,7 @@ private fun LazyListScope.homeRows(rows: List<HomeRow>, nav: Nav, ctx: Context, 
                     badge = if (row.style == RowStyle.ARRIVED) "CHEGOU"
                     else it.userData?.unplayed?.takeIf { n -> n > 0 && !Watched.isPlayed(it) }?.toString(),
                     played = Watched.isPlayed(it),
-                    onFocus = focusOf(onFocus, it),
+                    onFocus = focusOf(onFocus, it), modifier = tvRows.cardMod(row.key, it),
                     onClick = { nav.push(Route.Details(it.id)) },
                 )
             }
@@ -430,9 +452,35 @@ private fun TvHome(data: HomeData, slides: List<Item>, nav: Nav, onChanged: () -
             )
         )
 
-        Column(Modifier.fillMaxSize()) {
+        /* Foco saiu da tela inicial (menu lateral aberto) e voltou: se estava nas fileiras, volta
+           para o mesmo cartão. Sem isso o foco às vezes caía em outro lugar (ou nos botões do
+           destaque, escondidos na faixa compacta) e a marcação sumia. */
+        var homeFocused by remember { mutableStateOf(false) }
+        var leftFromRows by remember { mutableStateOf(false) }
+        fun refocusCard() = scope.launch {
+            withFrameNanos { }
+            fun target(): FocusRequester? = tvRows.lastCard?.let { tvRows.cards[it] }
+                ?: rows.getOrNull(curRow)?.key?.let { k -> tvRows.cards.entries.firstOrNull { it.key.startsWith("$k/") }?.value }
+            if (target()?.let { runCatching { it.requestFocus() }.isSuccess } == true) return@launch
+            // cartão saiu da composição: traz a fileira de volta e tenta de novo
+            if (curRow >= 0) runCatching { listState.scrollToItem(curRow) }
+            withFrameNanos { }
+            target()?.let { runCatching { it.requestFocus() } }
+        }
+        Column(
+            Modifier.fillMaxSize().onFocusChanged { f ->
+                if (f.hasFocus == homeFocused) return@onFocusChanged
+                homeFocused = f.hasFocus
+                if (!f.hasFocus) leftFromRows = browsing
+                else if (leftFromRows) refocusCard()
+            }
+        ) {
             // os botões continuam no lugar (cortados) na faixa compacta: ↑ na primeira fileira volta para eles
-            Box(Modifier.fillMaxWidth().height(headerH).clipToBounds()) {
+            Box(
+                Modifier.fillMaxWidth().height(headerH).clipToBounds()
+                    // foco nos botões: destaque grande (nunca botão em foco escondido na faixa)
+                    .onFocusChanged { if (it.hasFocus) browsing = false }
+            ) {
                 if (spot != null) Spotlight(
                     spot, nav, playFocus, onChanged,
                     Modifier.wrapContentHeight(Alignment.Top, unbounded = true).height(fullH), compact = browsing,
@@ -443,7 +491,8 @@ private fun TvHome(data: HomeData, slides: List<Item>, nav: Nav, onChanged: () -
                 LazyColumn(
                     Modifier
                         .weight(1f)
-                        .onFocusChanged { browsing = it.hasFocus }
+                        // só muda quando algo ganha foco: abrir o menu lateral não mexe no layout
+                        .onFocusChanged { if (it.hasFocus) browsing = true }
                         .onPreviewKeyEvent {
                             // ↑ na primeira fileira: volta para os botões do destaque
                             if (it.type == KeyEventType.KeyDown && it.key == Key.DirectionUp && curRow == firstRow) {

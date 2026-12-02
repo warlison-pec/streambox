@@ -16,6 +16,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.focus.FocusDirection
+import com.pecbox.streambox.ui.components.FocusMemory
+import com.pecbox.streambox.ui.components.LocalFocusMemory
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusRestorer
@@ -71,6 +73,7 @@ import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
@@ -242,6 +245,7 @@ private fun TvDrawerShell(
     val contentFocus = remember { FocusRequester() }
     val selectedFocus = remember { FocusRequester() }
     val firstFocus = remember { FocusRequester() }
+    val focusMemory = remember { FocusMemory() }
 
     /**
      * Garante que algum item da tela tem foco. Sem isso, ao trocar de tela pelo menu o foco
@@ -258,9 +262,24 @@ private fun TvDrawerShell(
         }
     }
 
-    fun close() {
+    /** [restore]: volta exatamente para o item que estava em foco antes de abrir o menu. */
+    fun close(restore: Boolean = true) {
         open = false
-        runCatching { contentFocus.requestFocus() }
+        val back = focusMemory.last?.takeIf { restore }
+        if (back == null || runCatching { back.requestFocus() }.isFailure) runCatching { contentFocus.requestFocus() }
+        // Confere depois que o menu saiu: na grade das bibliotecas o foco às vezes ficava "na tela"
+        // mas em nenhum item (sem marcação, só ← e OK respondiam). Insiste até um item ficar marcado.
+        if (back != null) scope.launch {
+            repeat(4) { attempt ->
+                withFrameNanos { }
+                if (open || focusMemory.current != null) return@launch
+                if (attempt == 2) focusManager.clearFocus(force = true)   // sai do foco "preso" antes de tentar de novo
+                if (runCatching { back.requestFocus() }.isFailure) {
+                    runCatching { contentFocus.requestFocus() }
+                    focusManager.moveFocus(FocusDirection.Next)
+                }
+            }
+        }
         scope.launch { ensureContentFocus() }
     }
 
@@ -295,7 +314,7 @@ private fun TvDrawerShell(
                         true
                     } else false
                 }
-        ) { content() }
+        ) { CompositionLocalProvider(LocalFocusMemory provides focusMemory, content = content) }
 
         // Dica discreta na borda: o menu está ali
         if (!open) Box(
@@ -318,7 +337,7 @@ private fun TvDrawerShell(
         ) {
             DrawerPanel(
                 items, selectedKey, selectedFocus, firstFocus, focusable = open,
-                onSelect = { r -> onSelect(r); close() },
+                onSelect = { r -> onSelect(r); close(restore = r.key == screenKey) },
                 onClose = { close() },
                 onFocusLost = { if (open) close() },
             )

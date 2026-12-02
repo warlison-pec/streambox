@@ -28,6 +28,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -57,14 +61,41 @@ import com.pecbox.streambox.ui.theme.TextMain
 import com.pecbox.streambox.ui.theme.TextMuted
 
 /**
+ * Itens com destaque de foco (tvFocus) na tela; dado pelo menu lateral da TV.
+ * [last] = último que teve foco; [current] = o que está em foco agora (null = nenhum item marcado).
+ */
+class FocusMemory {
+    var last: FocusRequester? = null
+    var current: FocusRequester? = null
+}
+
+val LocalFocusMemory = staticCompositionLocalOf<FocusMemory?> { null }
+
+/**
  * Destaque de foco para controle remoto: borda laranja + leve zoom.
  * Deve vir ANTES do clickable na cadeia de modificadores.
  */
 fun Modifier.tvFocus(shape: Shape = RoundedCornerShape(12.dp), zoom: Float = 1.06f): Modifier = composed {
     var focused by remember { mutableStateOf(false) }
     val scale by animateFloatAsState(if (focused) zoom else 1f, label = "focusScale")
+    // Na TV: anota este item como o último em foco, para o menu lateral devolver o foco para ele
+    val memory = LocalFocusMemory.current
+    val req = remember { FocusRequester() }
+    if (memory != null) DisposableEffect(memory) {
+        onDispose {
+            if (memory.last === req) memory.last = null
+            if (memory.current === req) memory.current = null
+        }
+    }
     this
-        .onFocusChanged { focused = it.isFocused }
+        .then(if (memory != null) Modifier.focusRequester(req) else Modifier)
+        .onFocusChanged {
+            focused = it.isFocused
+            if (memory != null) {
+                if (it.isFocused) { memory.last = req; memory.current = req }
+                else if (memory.current === req) memory.current = null
+            }
+        }
         .graphicsLayer { scaleX = scale; scaleY = scale }
         .then(if (focused) Modifier.border(3.dp, Orange, shape) else Modifier)
 }
